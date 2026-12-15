@@ -1,0 +1,7 @@
+pandas>=2,<4
+numpy>=1.26,<3
+opencv-python-headless>=4.9,<5
+pydantic>=2.7,<3
+plotly>=6,<7
+streamlit>=1.68,<2
+pytest>=8,<10

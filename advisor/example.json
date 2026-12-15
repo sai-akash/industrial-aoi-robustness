@@ -1,0 +1,33 @@
+{
+  "part_mm": [100, 60, 12],
+  "geometry": "box",
+  "material": "metal",
+  "surface": "reflective",
+  "faces": ["top"],
+  "accessible": ["top", "front", "right"],
+  "defect": "scratch",
+  "defect_mm": [2, 0.2],
+  "orientation": "along length",
+  "contrast": "low",
+  "coverage_pct": 100,
+  "motion": "conveyor",
+  "speed_mm_s": 200,
+  "cycle_ms": 80,
+  "mount_limit_mm": 420,
+  "wd_mm": [200, 400],
+  "target_px": 4,
+  "margin": 0.1,
+  "overlap": 0.15,
+  "max_tiles": 2,
+  "blur_limit_px": 0.5,
+  "exposure_us": 50,
+  "overhead_ms": 10,
+  "processing_ms_per_view": 15,
+  "budget": 2300,
+  "cameras": [
+    {"name":"A","px":[1920,1200],"sensor_mm":[9.6,6],"fps":60,"unit_cost":340},
+    {"name":"B","px":[3072,2048],"sensor_mm":[9,6],"fps":45,"unit_cost":650},
+    {"name":"C","px":[4096,3000],"sensor_mm":[8.192,6],"fps":30,"unit_cost":1100}
+  ],
+  "assumed": ["part_mm","geometry","material","surface","faces","accessible","defect","defect_mm","orientation","contrast","coverage_pct","motion","speed_mm_s","cycle_ms","mount_limit_mm","wd_mm","target_px","margin","overlap","max_tiles","blur_limit_px","exposure_us","overhead_ms","processing_ms_per_view","budget","cameras"]
+}
