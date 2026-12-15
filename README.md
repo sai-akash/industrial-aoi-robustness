@@ -6,6 +6,47 @@ An evaluation of how vision-language models, foundation models and conventional 
 
 **What I did.** I compared six models (PatchCore, PaDiM, AnomalyDINO, WinCLIP, Qwen2-VL, SmolVLM) on the MVTec AD `screw` category, measured where they fail using paired statistical tests, optimized inference for CPU, and traced a gap against a published paper to a bug in a third-party library.
 
+## Camera setup advisor
+
+Start **before training**. Can a camera sample a 0.2 mm scratch on a moving bracket? Which light should you try first, and how will you check whether it helps?
+
+From the repository root with Python 3.12, install the advisor with pretrained vision support. No LLM key is required. Model weights download on first use.
+
+```bash
+python -m venv .env
+source .env/bin/activate
+python -m pip install -r requirements-advisor-ai.txt
+streamlit run advisor_app.py
+```
+
+In **04 Captures**, select WinCLIP for a single photo or use a separate bank of known-good photos for PatchCore or AnomalyDINO. Review the anomaly heatmap and lighting trial before confirming measurements. For the lightweight offline workflow install only `requirements-advisor.txt` and select **Scratch screen only**. See the [model guide](docs/advisor.md#pretrained-inspection).
+
+Open **Candidates** with the [example brief](advisor/example.json). Compare B at 5.12 px across the scratch with C at 6.83 px. Reduce the width to 0.05 mm under **Requirements** to see why no available layout passes. Restore 0.2 mm and compare dark field and a dome on the bench. Example equipment, prices and timings are assumptions.
+
+![Interactive optical planning view](docs/layout.png)
+
+```mermaid
+flowchart LR
+  A[Task JSON and controls] --> B[Pydantic checks]
+  B --> C[Optics and timing]
+  B --> D[Lighting trials]
+  C --> E[Filter and rank]
+  D --> F[Engineering advisor]
+  E --> F
+  F --> G[Plotly layout and bench plan]
+  G --> H[OpenCV capture analysis]
+  H --> L[Pretrained inference and anomaly heatmaps]
+  L --> F
+  F --> I[JSON report and capture archive]
+  F --> J[Optional model selection]
+  J --> K[Verify against shortlist]
+  K --> I
+```
+
+[Engineering guide, scenario results and physical protocol](docs/advisor.md) · [Requirements screen](docs/requirements.png) · [Automated checks](tests/test_advisor.py)
+
+**Limitations.** Planar coverage and thin-lens estimates require mechanical and optical confirmation. Sampling alone cannot establish defect visibility. Cylinders and complex shapes require additional geometry. Physical trials and live LLM comparisons are pending. The historical MVTec results below concern a separate dataset.
+
 ## Key Results
 
 | Result | Evidence | Setting |

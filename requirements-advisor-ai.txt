@@ -1,0 +1,9 @@
+-r requirements-advisor.txt
+torch==2.8.0
+torchvision==0.23.0
+anomalib==2.7.0
+open-clip-torch==3.3.0
+matplotlib
+scipy
+scikit-learn
+tqdm
