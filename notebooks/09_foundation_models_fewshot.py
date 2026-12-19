@@ -45,65 +45,51 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 import torchvision.transforms.v2.functional as TF
-from scipy.stats import rankdata
-from sklearn.metrics import roc_auc_score, roc_curve
+from sklearn.metrics import roc_auc_score
 from torchvision.transforms import InterpolationMode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from augmentations import apply_augmentation_logged  # noqa: E402
+from distance_cubes import ROT_ANGLES, rotate_batch, score_dino, score_pc  # noqa: E402
+from fewshot import (  # noqa: E402
+    COLORS,
+    DINO_RES,
+    FULL_SHOT,
+    K_SHOTS,
+    M_DINO,
+    M_DINO_ROT,
+    M_PC,
+    M_PC_ROT,
+    M_SP,
+    M_WIN,
+    MAP_RES,
+    MODEL_ORDER,
+    N_SEEDS,
+    PC_RES,
+    WinClipScorer,
+    dino_cubes,
+    dino_features,
+    load_datasets,
+    pc_cubes,
+    pc_features,
+    reference_sets,
+    u8_to_float,
+    winclip_cubes,
+    winclip_encode,
+)
+from stats import boot_seed_mean_auc, ci, image_metrics, pixel_auroc  # noqa: E402
+from winclip_patch import apply_winclip_patch  # noqa: E402
 
 from anomalib.models import AnomalyDINO, Patchcore, WinClip  # noqa: E402
-from anomalib.models.image.winclip.torch_model import WinClipModel  # noqa: E402
-from anomalib.models.image.winclip.utils import class_scores, harmonic_aggregation  # noqa: E402
-
-
-def _window_embeddings_batch_first(self, feature_map: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
-    """Fixed WinClipModel._get_window_embeddings.
-
-    anomalib permutes the masked windows to (L, N, D) before calling the open_clip transformer, but open_clip 3.x
-    transformers take (N, L, D) and transpose internally when needed. With the extra permute, attention runs across
-    all windows of the batch as one long sequence, and every window comes out with the same embedding (std 0 across
-    windows and images). This version computes the same thing in the layout open_clip expects.
-    """
-    batch_size, n_masks = feature_map.shape[0], masks.shape[1]
-    class_index = torch.zeros(1, n_masks, dtype=int, device=feature_map.device)
-    masks = torch.cat((class_index, masks + 1)).T  # +1 to account for class token
-    masked = torch.cat([torch.index_select(feature_map, 1, mask) for mask in masks])
-    visual = self.clip.visual
-    masked = visual.transformer(visual.ln_pre(visual.patch_dropout(masked)))
-    pooled, _ = visual._pool(masked)  # noqa: SLF001
-    if visual.proj is not None:
-        pooled = pooled @ visual.proj
-    return pooled.reshape((n_masks, batch_size, -1)).permute(1, 0, 2)
-
+from anomalib.models.image.winclip.utils import class_scores  # noqa: E402
 
 WINCLIP_PATCHED = "--unpatched-winclip" not in sys.argv
 if WINCLIP_PATCHED:
-    WinClipModel._get_window_embeddings = _window_embeddings_batch_first  # noqa: SLF001
+    apply_winclip_patch()
 WINCLIP_TAG = "" if WINCLIP_PATCHED else "_unpatched"  # keeps cached encodings of the two versions apart
 
-try:
-    from anomalib.data import MVTecAD as MVTecDataModule
-except ImportError:
-    from anomalib.data import MVTec as MVTecDataModule
-
-K_SHOTS = [1, 2, 4, 8, 16]
-FULL_SHOT = 320
-N_SEEDS = 10
-ROT_ANGLES = [45, 90, 135, 180, 225, 270, 315]  # in addition to the unrotated reference
 ROB_K = 4
 ROBUSTNESS_CONDITIONS = [("none", 0), ("brightness", 3), ("noise", 1), ("blur", 1)]
-PC_RES, DINO_RES, MAP_RES = 256, 448, 128
-N_BOOT = 1000
-
-M_PC = "PatchCore R18"
-M_PC_ROT = "PatchCore R18 + rot8"
-M_DINO = "AnomalyDINO-S"
-M_DINO_ROT = "AnomalyDINO-S + rot8"
-M_WIN = "WinCLIP"
-M_SP = "Single-pass CLIP"
-MODEL_ORDER = [M_PC, M_PC_ROT, M_DINO, M_DINO_ROT, M_WIN, M_SP]
-COLORS = {M_PC: "#2980b9", M_PC_ROT: "#85c1e9", M_DINO: "#1e8449", M_DINO_ROT: "#82e0aa", M_WIN: "#6c3483", M_SP: "#c39bd3"}
 
 # Per-category MVTec `screw` image AUROC reported by the original papers (mean +- std over draws).
 # WinCLIP: Jeong et al., CVPR 2023, Table 10. AnomalyDINO-S: Damm et al., WACV 2025, Table 6 (672 px).
@@ -120,61 +106,6 @@ PUBLISHED = [
 ]
 
 
-def field(batch, name):
-    return getattr(batch, name) if hasattr(batch, name) else batch[name]
-
-
-def to_u8(img: torch.Tensor, size: int) -> torch.Tensor:
-    im = TF.resize(img, [size, size], interpolation=InterpolationMode.BILINEAR, antialias=True).clamp(0.0, 1.0)
-    return (im * 255.0).round().to(torch.uint8)
-
-
-def u8_to_float(x: torch.Tensor) -> torch.Tensor:
-    return x.float() / 255.0
-
-
-def load_datasets(data_root: Path):
-    """Returns train/test uint8 tensors at 256 and 448 px (both resized from the 1024 px originals),
-    test records, labels and 128x128 GT masks."""
-    dm = MVTecDataModule(root=str(data_root), category="screw", train_batch_size=16, eval_batch_size=16, num_workers=0)
-    dm.setup()
-
-    # The train dataloader shuffles; sort by path so reference indices and caches are stable.
-    train_items = []
-    for batch in dm.train_dataloader():
-        for p, im in zip(field(batch, "image_path"), field(batch, "image")):
-            train_items.append((str(p), {s: to_u8(im, s) for s in (PC_RES, DINO_RES)}))
-    train_items.sort(key=lambda t: t[0])
-    train = {s: [t[1][s] for t in train_items] for s in (PC_RES, DINO_RES)}
-
-    test_items = []
-    for batch in dm.test_dataloader():
-        imgs, labels, paths = field(batch, "image"), field(batch, "gt_label"), field(batch, "image_path")
-        gt = field(batch, "gt_mask")
-        for i in range(len(paths)):
-            m = torch.zeros(imgs[i].shape[-2:]) if gt is None else gt[i].float()
-            mask = F.adaptive_max_pool2d(m[None, None], MAP_RES)[0, 0].bool()
-            test_items.append((str(paths[i]), int(labels[i].item()), {s: to_u8(imgs[i], s) for s in (PC_RES, DINO_RES)}, mask))
-    test_items.sort(key=lambda t: t[0])
-
-    test = {s: [t[2][s] for t in test_items] for s in (PC_RES, DINO_RES)}
-    masks = [t[3] for t in test_items]
-    records = [
-        {
-            "image_idx": i,
-            "image_path": p,
-            "defect_type": Path(p).parent.name,
-            "label": label,
-            "clean_u8": ims[PC_RES].permute(1, 2, 0).numpy(),
-        }
-        for i, (p, label, ims, _) in enumerate(test_items)
-    ]
-    train = {s: torch.stack(v) for s, v in train.items()}
-    test = {s: torch.stack(v) for s, v in test.items()}
-    y = np.array([r["label"] for r in records], dtype=int)
-    return train, test, records, y, torch.stack(masks)
-
-
 def build_condition_u8(test_records: list[dict], deg: str, sev: int, seed: int = 0) -> torch.Tensor:
     """Degraded copies of the 256 px test images (same RNG scheme as the earlier notebooks)."""
     cond_idx = ROBUSTNESS_CONDITIONS.index((deg, sev))
@@ -189,72 +120,6 @@ def build_condition_u8(test_records: list[dict], deg: str, sev: int, seed: int =
     return torch.stack(out)
 
 
-def rotate_batch(x01: torch.Tensor, angle: float) -> torch.Tensor:
-    """Rotate each image about its centre, filling the exposed corners with the median border colour."""
-    out = []
-    for im in x01:
-        border = torch.cat([im[:, 0, :], im[:, -1, :], im[:, :, 0], im[:, :, -1]], dim=1).median(dim=1).values
-        out.append(TF.rotate(im, angle, interpolation=InterpolationMode.BILINEAR, fill=border.tolist()))
-    return torch.stack(out)
-
-
-def reference_sets() -> dict[int, list[int]]:
-    """Seed -> first-16 indices of that seed's permutation; the k-shot set is the first k."""
-    return {s: np.random.default_rng(s + 100).permutation(FULL_SHOT)[: max(K_SHOTS)].tolist() for s in range(N_SEEDS)}
-
-
-# ----------------------------------------------------------------------------------------------
-# Feature extraction
-# ----------------------------------------------------------------------------------------------
-
-
-@torch.inference_mode()
-def pc_features(pc, x01: torch.Tensor, bs: int = 32) -> torch.Tensor:
-    """PatchCore layer2+layer3 embeddings, (N, P, D)."""
-    m = pc.model
-    m.eval()
-    out = []
-    for i in range(0, len(x01), bs):
-        b = pc.pre_processor(x01[i : i + bs])
-        feats = {layer: m.feature_pooler(f) for layer, f in m.feature_extractor(b).items()}
-        out.append(m.generate_embedding(feats).permute(0, 2, 3, 1).flatten(1, 2))
-    return torch.cat(out)
-
-
-@torch.inference_mode()
-def dino_features(dino, x01: torch.Tensor, bs: int = 16) -> tuple[torch.Tensor, torch.Tensor]:
-    """L2-normalised DINOv2 patch tokens (N, P, D) and anomalib's PCA foreground masks (N, P)."""
-    m = dino.model
-    m.eval()
-    feats, masks = [], []
-    for i in range(0, len(x01), bs):
-        b = dino.pre_processor(x01[i : i + bs])
-        f = m.extract_features(b)
-        grid = (b.shape[-2] // m.patch_size, b.shape[-1] // m.patch_size)
-        mk = torch.from_numpy(m.compute_background_masks(f.cpu().numpy(), grid))
-        mk[mk.sum(dim=1) < 0.05 * mk.shape[1]] = True  # mask collapsed: keep every patch
-        feats.append(F.normalize(f, p=2, dim=-1))
-        masks.append(mk)
-    return torch.cat(feats), torch.cat(masks)
-
-
-@torch.inference_mode()
-def winclip_encode(win, x01: torch.Tensor, bs: int = 8, tag: str = "") -> dict[str, torch.Tensor]:
-    """anomalib WinClipModel.encode_image: global, 2x2/3x3 window and patch embeddings (fp16)."""
-    m = win.model
-    m.eval()
-    out = {"img": [], "w2": [], "w3": [], "patch": []}
-    t0 = time.perf_counter()
-    for i in range(0, len(x01), bs):
-        ie, (w2, w3), pe = m.encode_image(win.pre_processor(x01[i : i + bs]))
-        for key, v in zip(out, (ie, w2, w3, pe)):
-            out[key].append(v.half())
-        done = min(i + bs, len(x01))
-        if done % 40 == 0 or done == len(x01):
-            print(f"    [WinCLIP {tag}] {done}/{len(x01)} images, {time.perf_counter() - t0:.0f}s", flush=True)
-    return {k: torch.cat(v) for k, v in out.items()}
-
-
 def cached(path: Path, fn):
     if path.exists():
         return torch.load(path)
@@ -262,174 +127,6 @@ def cached(path: Path, fn):
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(result, path)
     return result
-
-
-# ----------------------------------------------------------------------------------------------
-# Distance cubes: (N_test, P, R) = distance from each test patch to its nearest patch of reference r.
-# Any k-shot memory bank is then a min over a subset of the last axis.
-# ----------------------------------------------------------------------------------------------
-
-
-@torch.inference_mode()
-def cos_cube(test: torch.Tensor, refs: torch.Tensor, ref_masks: torch.Tensor | None = None, chunk: int = 32768) -> torch.Tensor:
-    """Cosine distance cube for L2-normalised features."""
-    n, p, d = test.shape
-    flat = test.reshape(-1, d).float()
-    out = torch.empty(n * p, len(refs))
-    for r in range(len(refs)):
-        ref = refs[r].float()
-        if ref_masks is not None:
-            ref = ref[ref_masks[r]]
-        for c in range(0, len(flat), chunk):
-            out[c : c + chunk, r] = 1.0 - (flat[c : c + chunk] @ ref.T).amax(dim=1)
-    return out.view(n, p, -1).clamp_(0.0, 2.0)
-
-
-@torch.inference_mode()
-def l2_cube(test: torch.Tensor, refs: torch.Tensor, chunk: int = 32768) -> torch.Tensor:
-    n, p, d = test.shape
-    flat = test.reshape(-1, d)
-    tn = (flat**2).sum(dim=1)
-    out = torch.empty(n * p, len(refs))
-    for r in range(len(refs)):
-        ref = refs[r]
-        rn = (ref**2).sum(dim=1)
-        for c in range(0, len(flat), chunk):
-            d2 = tn[c : c + chunk, None] + rn[None] - 2.0 * flat[c : c + chunk] @ ref.T
-            out[c : c + chunk, r] = d2.amin(dim=1).clamp_min(0.0).sqrt()
-    return out.view(n, p, -1)
-
-
-def rotation_cube(base_cube: torch.Tensor, ref_x01: torch.Tensor, cube_fn) -> torch.Tensor:
-    """Min over the unrotated cube and the cubes of each rotated copy of the references."""
-    out = base_cube.clone()
-    for a in ROT_ANGLES:
-        torch.minimum(out, cube_fn(rotate_batch(ref_x01, a)), out=out)
-    return out
-
-
-def pc_cubes(pc, test_x01, ref_x01, rot_pos: list[int] | None):
-    """PatchCore cubes vs. all given references, plus the rotation-augmented cube for rot_pos."""
-    t = pc_features(pc, test_x01)
-    base = l2_cube(t, pc_features(pc, ref_x01))
-    rot = None
-    if rot_pos is not None:
-        rot = rotation_cube(base[:, :, rot_pos], ref_x01[rot_pos], lambda xr: l2_cube(t, pc_features(pc, xr)))
-    return base, rot
-
-
-def dino_cubes(dino, test_x01, ref_x01, rot_pos: list[int] | None):
-    t, t_mask = dino_features(dino, test_x01)
-    r, r_mask = dino_features(dino, ref_x01)
-    base = cos_cube(t, r, r_mask)
-    del r
-    rot = None
-    if rot_pos is not None:
-        rot = rotation_cube(base[:, :, rot_pos], ref_x01[rot_pos], lambda xr: cos_cube(t, *dino_features(dino, xr)))
-    return base, rot, t_mask
-
-
-def winclip_cubes(test_emb: dict, ref_emb: dict) -> dict[str, torch.Tensor]:
-    """Cosine-distance cubes for the patch scale and both window scales."""
-    return {
-        key: cos_cube(F.normalize(test_emb[key].float(), dim=-1), F.normalize(ref_emb[key].float(), dim=-1))
-        for key in ("patch", "w2", "w3")
-    }
-
-
-# ----------------------------------------------------------------------------------------------
-# Scorers: given reference positions -> (image scores (N,), anomaly maps (N, MAP_RES, MAP_RES))
-# ----------------------------------------------------------------------------------------------
-
-
-def to_map(patch_scores: torch.Tensor, grid: int, blur: bool) -> torch.Tensor:
-    m = F.interpolate(patch_scores.view(-1, 1, grid, grid), size=(MAP_RES, MAP_RES), mode="bilinear", align_corners=False)
-    if blur:  # anomalib's AnomalyMapGenerator uses sigma=4 at 256 px
-        m = TF.gaussian_blur(m, kernel_size=[9, 9], sigma=[2.0, 2.0])
-    return m[:, 0]
-
-
-def score_pc(cube, pos):
-    patch = cube[:, :, pos].amin(dim=2)
-    return patch.amax(dim=1), to_map(patch, int(patch.shape[1] ** 0.5), blur=True)
-
-
-def score_dino(cube, pos, test_mask):
-    patch = cube[:, :, pos].amin(dim=2) * test_mask
-    top = max(1, int(patch.shape[1] * 0.01))
-    return patch.topk(top, dim=1).values.mean(dim=1), to_map(patch, int(patch.shape[1] ** 0.5), blur=True)
-
-
-class WinClipScorer:
-    """Reproduces WinClipModel.forward from cached encodings for any reference subset."""
-
-    def __init__(self, win, test_emb: dict, cubes: dict | None):
-        self.m = win.model
-        self.cubes = cubes
-        self.grid = tuple(self.m.grid_size)
-        text = self.m.text_embeddings.float()
-        self.zs_img = class_scores(test_emb["img"].float(), text, self.m.temperature, target_class=1)
-        windows = [test_emb["w2"].float(), test_emb["w3"].float()]
-        self.zs_map = self.m._compute_zero_shot_scores(self.zs_img, windows)  # noqa: SLF001
-
-    def _upsample(self, m):
-        return F.interpolate(m[:, None], size=(MAP_RES, MAP_RES), mode="bilinear", align_corners=False)[:, 0]
-
-    def few_shot_map(self, pos):
-        va = {k: self.cubes[k][:, :, pos].amin(dim=2) / 2.0 for k in ("patch", "w2", "w3")}
-        maps = [va["patch"].reshape(-1, *self.grid)]
-        for key, mask in zip(("w2", "w3"), self.m.masks):
-            maps.append(harmonic_aggregation(va[key], self.grid, mask))
-        return torch.stack(maps).mean(dim=0), va["patch"]
-
-    def winclip(self, pos):
-        if not pos:
-            return self.zs_img, self._upsample(self.zs_map)
-        fs, _ = self.few_shot_map(pos)
-        return (self.zs_img + fs.amax(dim=(-2, -1))) / 2.0, self._upsample((self.zs_map + fs) / 2.0)
-
-    def single_pass(self, pos):
-        va = self.cubes["patch"][:, :, pos].amin(dim=2) / 2.0
-        return (self.zs_img + va.amax(dim=1)) / 2.0, self._upsample(va.reshape(-1, *self.grid))
-
-
-# ----------------------------------------------------------------------------------------------
-# Metrics
-# ----------------------------------------------------------------------------------------------
-
-
-def image_metrics(y: np.ndarray, s: np.ndarray) -> dict:
-    fpr, tpr, _ = roc_curve(y, s)
-    return {
-        "img_auroc": float(roc_auc_score(y, s)),
-        "fpr_at_95tpr": float(fpr[np.searchsorted(tpr, 0.95)]),
-        "fpr_at_99tpr": float(fpr[np.searchsorted(tpr, 0.99)]),
-    }
-
-
-def pixel_auroc(gt: torch.Tensor, maps: torch.Tensor) -> float:
-    return float(roc_auc_score(gt.flatten().numpy(), maps.flatten().numpy()))
-
-
-def fast_auc(y: np.ndarray, s: np.ndarray) -> np.ndarray:
-    """Row-wise AUROC via the Mann-Whitney statistic; y, s are (B, n)."""
-    ranks = rankdata(s, axis=1)
-    n1 = y.sum(axis=1)
-    n0 = y.shape[1] - n1
-    return ((ranks * y).sum(axis=1) - n1 * (n1 + 1) / 2.0) / (n1 * n0)
-
-
-BOOT_IDX = np.random.default_rng(42).integers(0, 160, size=(N_BOOT, 160))
-
-
-def boot_seed_mean_auc(y: np.ndarray, score_list: list[np.ndarray]) -> np.ndarray:
-    """Bootstrap distribution (over test images) of the seed-averaged AUROC."""
-    yb = y[BOOT_IDX]
-    return np.mean([fast_auc(yb, s[BOOT_IDX]) for s in score_list], axis=0)
-
-
-def ci(dist: np.ndarray) -> tuple[float, float]:
-    return float(np.percentile(dist, 2.5)), float(np.percentile(dist, 97.5))
 
 
 # ----------------------------------------------------------------------------------------------

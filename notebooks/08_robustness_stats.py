@@ -35,7 +35,6 @@ Usage (from repo root):
 import argparse
 import json
 import platform
-import random
 import sys
 from pathlib import Path
 
@@ -50,29 +49,16 @@ from torchvision.transforms import InterpolationMode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from augmentations import apply_augmentation_logged  # noqa: E402
+from onnx_patchcore import MVTecDataModule, field, set_seed  # noqa: E402
+from stats import f1_threshold, stratified_cal_eval_split  # noqa: E402
 
 import anomalib  # noqa: E402
 from anomalib.engine import Engine  # noqa: E402
 from anomalib.models import Padim, Patchcore  # noqa: E402
 
-try:
-    from anomalib.data import MVTecAD as MVTecDataModule
-except ImportError:
-    from anomalib.data import MVTec as MVTecDataModule
-
 CONDITIONS = [("none", 0)] + [(d, s) for d in ("brightness", "noise", "blur") for s in range(1, 6)]
 STOCHASTIC = {"brightness", "noise"}
 DEFECT_TYPES = ["manipulated_front", "scratch_head", "scratch_neck", "thread_side", "thread_top"]
-
-
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-
-def field(batch, name):
-    return getattr(batch, name) if hasattr(batch, name) else batch[name]
 
 
 def order_conditions(df: pd.DataFrame) -> pd.DataFrame:
@@ -153,21 +139,6 @@ def score_model_all_conditions(model, model_name: str, u8_all: np.ndarray, label
                     })
         print(f"  [{model_name}] scored {min(offset + batch_size, n_total)}/{n_total} images", flush=True)
     return pd.DataFrame(rows)
-
-
-def stratified_cal_eval_split(preds: pd.DataFrame) -> tuple[set[str], set[str]]:
-    """Deterministic 50/50 stratified split of unique images by defect_type."""
-    meta = preds[["image_path", "defect_type"]].drop_duplicates().sort_values("image_path")
-    cal_paths, eval_paths = set(), set()
-    for _, grp in meta.groupby("defect_type", sort=True):
-        paths = grp["image_path"].tolist()
-        for idx, p in enumerate(paths):
-            if idx % 2 == 0:
-                cal_paths.add(p)
-            else:
-                eval_paths.add(p)
-    assert not (cal_paths & eval_paths), "cal/eval overlap"
-    return cal_paths, eval_paths
 
 
 def bootstrap_single_model(df: pd.DataFrame, seed0: int, n_boot: int, rng_seed: int) -> pd.DataFrame:
@@ -300,19 +271,6 @@ def seed_spread(df: pd.DataFrame) -> pd.DataFrame:
     return agg.sort_values(["model", "_o"]).drop(columns=["_o"]).reset_index(drop=True)
 
 
-def f1_threshold(y: np.ndarray, s: np.ndarray) -> float:
-    best_t, best_f1 = None, -1.0
-    for t in np.unique(s):
-        pred = s >= t
-        tp = np.sum(pred & (y == 1))
-        fp = np.sum(pred & (y == 0))
-        fn = np.sum(~pred & (y == 1))
-        f1 = 2 * tp / max(2 * tp + fp + fn, 1)
-        if f1 > best_f1:
-            best_f1, best_t = f1, t
-    return float(best_t)
-
-
 def per_defect_detection(eval_df: pd.DataFrame, thr: float, seed0: int) -> pd.DataFrame:
     d = eval_df[(eval_df.seed == seed0) | (~eval_df.degradation.isin(STOCHASTIC))].copy()
     d["pred"] = d.score >= thr
@@ -425,7 +383,7 @@ def main() -> None:
     p.add_argument("--category", default="screw")
     p.add_argument("--coreset", type=float, default=0.01)
     p.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
-    p.add_argument("--n-boot", type=int, default=2000)
+    p.add_argument("--n-boot", "--n-bootstrap", dest="n_boot", type=int, default=2000)
     p.add_argument("--out", default="results/stats")
     p.add_argument("--reuse-predictions", action="store_true",
                    help="Reuse existing PatchCore predictions and checkpoints if present")
@@ -533,9 +491,15 @@ def main() -> None:
     def_auroc_pd.to_csv(out / "padim_per_defect_auroc.csv", index=False)
 
     # 6. Save run configuration & package metadata
-    import albumentations
     import cv2
     import sklearn
+
+    try:
+        import albumentations
+
+        albu_ver = albumentations.__version__
+    except ImportError:
+        albu_ver = None
 
     env = {
         "platform": platform.platform(),
@@ -545,7 +509,7 @@ def main() -> None:
         "numpy": np.__version__,
         "scikit_learn": sklearn.__version__,
         "opencv": cv2.__version__,
-        "albumentations": albumentations.__version__,
+        "albumentations": albu_ver,
         "patchcore_coreset": args.coreset,
         "patchcore_layers": ["layer2", "layer3"],
         "padim_layers": ["layer1", "layer2", "layer3"],

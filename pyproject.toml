@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "industrial-aoi-robustness"
+version = "0.2.0"
+description = "Few-shot foundation models, VLM judges, optical robustness, and CPU/ONNX optimization for industrial AOI"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [
+    { name = "Sai Akash Agasthiraju Seshachalam" },
+]
+dependencies = [
+    "torch>=2.4",
+    "torchvision>=0.19",
+    "anomalib>=2.1,<3.0",
+    "open-clip-torch>=3.0,<4.0",
+    "transformers>=4.55,<5.0",
+    "onnx>=1.16",
+    "onnxruntime>=1.19",
+    "opencv-python>=4.8",
+    "Pillow>=10.0",
+    "numpy>=1.26,<3.0",
+    "scipy>=1.11",
+    "scikit-learn>=1.4",
+    "pandas>=2.1",
+    "matplotlib>=3.8",
+    "seaborn>=0.13",
+    "tqdm>=4.66",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[tool.setuptools]
+py-modules = ["augmentations", "camera_setup", "distance_cubes", "fewshot", "onnx_patchcore", "stats", "winclip_patch"]
+package-dir = { "" = "src" }
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"

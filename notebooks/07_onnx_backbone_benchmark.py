@@ -35,11 +35,11 @@ Usage (from the repo root):
 import argparse
 import json
 import platform
-import random
-import time
+import sys
 from pathlib import Path
 
 import numpy as np
+import onnxruntime as ort
 import pandas as pd
 import torch
 from sklearn.metrics import roc_auc_score
@@ -48,102 +48,19 @@ import anomalib
 from anomalib.engine import Engine
 from anomalib.models import Patchcore
 
-try:  # anomalib >= 2.0 name
-    from anomalib.data import MVTecAD as MVTecDataModule
-except ImportError:  # older alias
-    from anomalib.data import MVTec as MVTecDataModule
-
-import onnxruntime as ort
-
-
-# --------------------------------------------------------------------------- #
-# Helpers
-# --------------------------------------------------------------------------- #
-def set_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-
-def field(batch, name):
-    return getattr(batch, name) if hasattr(batch, name) else batch[name]
-
-
-def summarize(times_ms: np.ndarray, prefix: str) -> dict:
-    return {
-        f"{prefix}_p50_ms": round(float(np.percentile(times_ms, 50)), 2),
-        f"{prefix}_p95_ms": round(float(np.percentile(times_ms, 95)), 2),
-    }
-
-
-def time_calls(fn, inputs, warmup: int, runs: int) -> np.ndarray:
-    """Batch-1 latency in ms: call fn on inputs[k % len(inputs)]."""
-    for k in range(warmup):
-        fn(inputs[k % len(inputs)])
-    out = []
-    for k in range(runs):
-        x = inputs[k % len(inputs)]
-        t0 = time.perf_counter()
-        fn(x)
-        out.append((time.perf_counter() - t0) * 1e3)
-    return np.asarray(out)
-
-
-# --------------------------------------------------------------------------- #
-# Stage 1 (backbone) as a standalone module, and stage 2 (kNN) as a function
-# --------------------------------------------------------------------------- #
-class EmbeddingNet(torch.nn.Module):
-    """Backbone -> pooled multi-layer patch embedding, as in PatchcoreModel.forward."""
-
-    def __init__(self, patchcore_model: torch.nn.Module):
-        super().__init__()
-        self.pm = patchcore_model
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        features = self.pm.feature_extractor(x)
-        features = {layer: self.pm.feature_pooler(f) for layer, f in features.items()}
-        return self.pm.generate_embedding(features)  # (B, D, H, W)
-
-
-@torch.inference_mode()
-def knn_stage(pm, embedding: torch.Tensor):
-    """Stage 2: image score + patch-score grid, mirroring PatchcoreModel.forward."""
-    embedding = embedding.type(pm.memory_bank.dtype)
-    batch_size, _, width, height = embedding.shape
-    embedding = pm.reshape_embedding(embedding)
-    patch_scores, locations = pm.nearest_neighbors(embedding=embedding, n_neighbors=1)
-    patch_scores = patch_scores.reshape((batch_size, -1))
-    locations = locations.reshape((batch_size, -1))
-    pred_score = pm.compute_anomaly_score(patch_scores, locations, embedding)
-    return pred_score, patch_scores.reshape((batch_size, 1, width, height))
-
-
-@torch.inference_mode()
-def map_stage(pm, patch_grid: torch.Tensor, output_size) -> torch.Tensor:
-    """Stage 3: anomaly heatmap at input resolution."""
-    return pm.anomaly_map_generator(patch_grid, output_size)
-
-
-def export_onnx(net: torch.nn.Module, example: torch.Tensor, path: Path) -> None:
-    kwargs = dict(
-        input_names=["image"],
-        output_names=["embedding"],
-        dynamic_axes={"image": {0: "batch"}, "embedding": {0: "batch"}},
-        opset_version=17,
-    )
-    with torch.no_grad():
-        try:  # PyTorch >= 2.5: use the TorchScript-based exporter explicitly
-            torch.onnx.export(net, example, str(path), dynamo=False, **kwargs)
-        except TypeError:  # older PyTorch has no `dynamo` argument
-            torch.onnx.export(net, example, str(path), **kwargs)
-
-
-def make_session(path: Path, threads: int) -> ort.InferenceSession:
-    so = ort.SessionOptions()
-    so.intra_op_num_threads = threads
-    so.inter_op_num_threads = 1
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from onnx_patchcore import (  # noqa: E402
+    EmbeddingNet,
+    MVTecDataModule,
+    export_onnx,
+    field,
+    knn_stage,
+    make_session,
+    map_stage,
+    set_seed,
+    summarize,
+    time_calls,
+)
 
 
 # --------------------------------------------------------------------------- #

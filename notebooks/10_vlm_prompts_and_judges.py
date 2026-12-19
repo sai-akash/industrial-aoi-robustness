@@ -28,7 +28,7 @@ Usage:
 """
 
 import argparse
-import importlib.util
+import sys
 import time
 from pathlib import Path
 
@@ -40,9 +40,27 @@ import torch.nn.functional as F
 from PIL import Image
 from sklearn.metrics import roc_auc_score
 
-spec = importlib.util.spec_from_file_location("nb09", Path(__file__).resolve().parent / "09_foundation_models_fewshot.py")
-nb09 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(nb09)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from distance_cubes import score_dino  # noqa: E402
+from fewshot import (  # noqa: E402
+    COLORS,
+    DINO_RES,
+    M_DINO_ROT,
+    M_PC,
+    M_WIN,
+    N_SEEDS,
+    WinClipScorer,
+    load_datasets,
+    reference_sets,
+    winclip_cubes,
+)
+from stats import boot_seed_mean_auc, ci, image_metrics, pixel_auroc  # noqa: E402
+from winclip_patch import apply_winclip_patch  # noqa: E402
+
+WINCLIP_PATCHED = "--unpatched-winclip" not in sys.argv
+if WINCLIP_PATCHED:
+    apply_winclip_patch()
+WINCLIP_TAG = "" if WINCLIP_PATCHED else "_unpatched"
 
 from anomalib.models import WinClip  # noqa: E402
 from anomalib.models.image.winclip.prompting import ANOMALOUS_STATES, NORMAL_STATES, TEMPLATES  # noqa: E402
@@ -130,13 +148,13 @@ def zero_shot(model, text: torch.Tensor, emb: dict) -> tuple[torch.Tensor, torch
 def clip_prompt_stage(args):
     torch.set_num_threads(args.threads)
     cache = args.cache_dir
-    if not (cache / f"winclip_train{nb09.WINCLIP_TAG}.pt").exists():
+    if not (cache / f"winclip_train{WINCLIP_TAG}.pt").exists():
         raise SystemExit("Run notebooks/09_foundation_models_fewshot.py first to cache WinCLIP encodings.")
     print("Loading test labels / masks and cached WinCLIP encodings...", flush=True)
-    _, _, records, y, gt = nb09.load_datasets(args.data_root)
-    win_train = torch.load(cache / f"winclip_train{nb09.WINCLIP_TAG}.pt")
-    win_test = torch.load(cache / f"winclip_test_none0{nb09.WINCLIP_TAG}.pt")
-    refsets = nb09.reference_sets()
+    _, _, records, y, gt = load_datasets(args.data_root)
+    win_train = torch.load(cache / f"winclip_train{WINCLIP_TAG}.pt")
+    win_test = torch.load(cache / f"winclip_test_none0{WINCLIP_TAG}.pt")
+    refsets = reference_sets()
     union = sorted({i for v in refsets.values() for i in v[:K_FEW]})
     upos = {i: p for p, i in enumerate(union)}
 
@@ -145,7 +163,7 @@ def clip_prompt_stage(args):
     model = win.model
     sets = prompt_sets(model.clip)
 
-    scorer = nb09.WinClipScorer(win, win_test, nb09.winclip_cubes(win_test, {k: v[union] for k, v in win_train.items()}))
+    scorer = WinClipScorer(win, win_test, winclip_cubes(win_test, {k: v[union] for k, v in win_train.items()}))
     rows, scores = [], {}
     for name, text in sets.items():
         zs_img, zs_map = zero_shot(model, text, win_test)
@@ -156,13 +174,13 @@ def clip_prompt_stage(args):
         }
         for mode, (img, maps) in variants.items():
             s = img.numpy().astype(np.float64)
-            rows.append({"prompts": name, "mode": mode, "k_shot": 0, "seed": 0, **nb09.image_metrics(y, s), "pixel_auroc": nb09.pixel_auroc(gt, maps)})
+            rows.append({"prompts": name, "mode": mode, "k_shot": 0, "seed": 0, **image_metrics(y, s), "pixel_auroc": pixel_auroc(gt, maps)})
             scores[(name, mode, 0)] = s
         scorer.zs_img, scorer.zs_map = zs_img, zs_map
-        for seed in range(nb09.N_SEEDS):
+        for seed in range(N_SEEDS):
             img, maps = scorer.winclip([upos[i] for i in refsets[seed][:K_FEW]])
             s = img.numpy().astype(np.float64)
-            rows.append({"prompts": name, "mode": f"{K_FEW}-shot WinCLIP+", "k_shot": K_FEW, "seed": seed, **nb09.image_metrics(y, s), "pixel_auroc": nb09.pixel_auroc(gt, maps)})
+            rows.append({"prompts": name, "mode": f"{K_FEW}-shot WinCLIP+", "k_shot": K_FEW, "seed": seed, **image_metrics(y, s), "pixel_auroc": pixel_auroc(gt, maps)})
             scores[(name, f"{K_FEW}-shot WinCLIP+", seed)] = s
 
     runs = pd.DataFrame(rows)
@@ -171,7 +189,7 @@ def clip_prompt_stage(args):
     summary, paired = [], []
     for (name, mode), g in runs.groupby(["prompts", "mode"], sort=False):
         runs_s = [scores[(name, mode, s)] for s in g.seed]
-        lo, hi = nb09.ci(nb09.boot_seed_mean_auc(y, runs_s))
+        lo, hi = ci(boot_seed_mean_auc(y, runs_s))
         summary.append(
             {
                 "prompts": name,
@@ -187,9 +205,9 @@ def clip_prompt_stage(args):
         )
         if name != "A default":
             base = [scores[("A default", mode, s)] for s in g.seed]
-            diff = nb09.boot_seed_mean_auc(y, runs_s) - nb09.boot_seed_mean_auc(y, base)
+            diff = boot_seed_mean_auc(y, runs_s) - boot_seed_mean_auc(y, base)
             point = np.mean([roc_auc_score(y, s) for s in runs_s]) - np.mean([roc_auc_score(y, s) for s in base])
-            dlo, dhi = nb09.ci(diff)
+            dlo, dhi = ci(diff)
             paired.append({"prompts": name, "mode": mode, "diff_vs_default": point, "ci_low": dlo, "ci_high": dhi, "ci_excludes_0": bool(dlo > 0 or dhi < 0)})
     summary = pd.DataFrame(summary).round(4)
     paired = pd.DataFrame(paired).round(4)
@@ -248,10 +266,10 @@ def judge(model, proc, yes_ids, no_ids, images: list[Image.Image]) -> dict:
 
 def vlm_stage(args):
     torch.set_num_threads(args.threads)
-    train, test, records, y, _ = nb09.load_datasets(args.data_root)
+    train, test, records, y, _ = load_datasets(args.data_root)
     to_pil = lambda t: Image.fromarray(t.permute(1, 2, 0).numpy())  # noqa: E731
-    test_pil = [to_pil(t) for t in test[nb09.DINO_RES]]
-    refsets = nb09.reference_sets()
+    test_pil = [to_pil(t) for t in test[DINO_RES]]
+    refsets = reference_sets()
     out_csv = args.out_dir / "vlm_judge_scores.csv"
     done = pd.read_csv(out_csv) if out_csv.exists() else pd.DataFrame(columns=["model", "mode", "seed", "image_idx"])
     key = set(zip(done.model, done["mode"], done.seed, done.image_idx))
@@ -259,7 +277,7 @@ def vlm_stage(args):
     for name in args.vlm_models:
         print(f"Loading {name}...", flush=True)
         model, proc, yes_ids, no_ids = load_vlm(name)
-        jobs = [("0-shot", 0, None)] + [("1-shot", s, to_pil(train[nb09.DINO_RES][refsets[s][0]])) for s in VLM_SEEDS[name]]
+        jobs = [("0-shot", 0, None)] + [("1-shot", s, to_pil(train[DINO_RES][refsets[s][0]])) for s in VLM_SEEDS[name]]
         for mode, seed, ref in jobs:
             rows, t0 = [], time.perf_counter()
             for i, img in enumerate(test_pil):
@@ -285,10 +303,10 @@ def summarize_vlm(args, y):
             if len(gs) < len(y):
                 continue
             s = gs.score.to_numpy()
-            per_seed.append({**nb09.image_metrics(y, s), "said_yes_good": gs[gs.label == 0].argmax_is_yes.mean(), "said_yes_defect": gs[gs.label == 1].argmax_is_yes.mean(), "scores": s})
+            per_seed.append({**image_metrics(y, s), "said_yes_good": gs[gs.label == 0].argmax_is_yes.mean(), "said_yes_defect": gs[gs.label == 1].argmax_is_yes.mean(), "scores": s})
         if not per_seed:
             continue
-        lo, hi = nb09.ci(nb09.boot_seed_mean_auc(y, [p["scores"] for p in per_seed]))
+        lo, hi = ci(boot_seed_mean_auc(y, [p["scores"] for p in per_seed]))
         aucs = [p["img_auroc"] for p in per_seed]
         rows.append(
             {
@@ -318,14 +336,14 @@ def vlm_paired(args, df: pd.DataFrame, y: np.ndarray):
     """Paired bootstrap: each VLM judge vs. the notebook 09 detectors on the same test images and,
     at 1-shot, the same reference image (refsets[seed][0])."""
     cache = args.cache_dir
-    refsets = nb09.reference_sets()
+    refsets = reference_sets()
     union = sorted({i for v in refsets.values() for i in v})
     upos = {i: p for p, i in enumerate(union)}
     win = WinClip(class_name="screw", k_shot=0)
     win.model.setup("screw", None)
-    win_test = torch.load(cache / f"winclip_test_none0{nb09.WINCLIP_TAG}.pt")
-    win_train = torch.load(cache / f"winclip_train{nb09.WINCLIP_TAG}.pt")
-    wsc = nb09.WinClipScorer(win, win_test, nb09.winclip_cubes(win_test, win_train))
+    win_test = torch.load(cache / f"winclip_test_none0{WINCLIP_TAG}.pt")
+    win_train = torch.load(cache / f"winclip_train{WINCLIP_TAG}.pt")
+    wsc = WinClipScorer(win, win_test, winclip_cubes(win_test, win_train))
     _, dino_rot, dino_tmask = torch.load(cache / "dino_cubes_clean448.pt")
 
     def detector(name, seed):
@@ -334,7 +352,7 @@ def vlm_paired(args, df: pd.DataFrame, y: np.ndarray):
         ref = refsets[seed][0]
         if name == "WinCLIP+ 1-shot":
             return wsc.winclip([ref])[0]
-        return nb09.score_dino(dino_rot, [upos[ref]], dino_tmask)[0]
+        return score_dino(dino_rot, [upos[ref]], dino_tmask)[0]
 
     rows = []
     for (name, mode), g in df.groupby(["model", "mode"], sort=False):
@@ -343,9 +361,9 @@ def vlm_paired(args, df: pd.DataFrame, y: np.ndarray):
         opponents = ["WinCLIP 0-shot"] if mode == "0-shot" else ["WinCLIP+ 1-shot", "AnomalyDINO-S + rot8 1-shot"]
         for opp in opponents:
             det = [detector(opp, s).numpy().astype(np.float64) for s in seeds]
-            diff = nb09.boot_seed_mean_auc(y, vlm) - nb09.boot_seed_mean_auc(y, det)
+            diff = boot_seed_mean_auc(y, vlm) - boot_seed_mean_auc(y, det)
             point = np.mean([roc_auc_score(y, s) for s in vlm]) - np.mean([roc_auc_score(y, s) for s in det])
-            lo, hi = nb09.ci(diff)
+            lo, hi = ci(diff)
             rows.append({"vlm": f"{name} {mode}", "vs": opp, "n_seeds": len(seeds), "diff_auroc": point, "ci_low": lo, "ci_high": hi, "ci_excludes_0": bool(lo > 0 or hi < 0)})
     out = pd.DataFrame(rows).round(4)
     out.to_csv(args.out_dir / "vlm_judge_paired.csv", index=False)
@@ -390,9 +408,9 @@ def make_plot(args):
         acc = pd.read_csv(ref_dir / "fewshot_summary.csv")
         lat = pd.read_csv(ref_dir / "foundation_latency.csv")
         lat = lat[lat.threads == lat.threads.max()].set_index("model")
-        for m, k, label in [(nb09.M_WIN, 0, "WinCLIP 0-shot"), (nb09.M_WIN, 1, "WinCLIP+ 1-shot"), (nb09.M_DINO_ROT, 1, "AnomalyDINO+rot 1-shot"), (nb09.M_PC, 1, "PatchCore 1-shot")]:
+        for m, k, label in [(M_WIN, 0, "WinCLIP 0-shot"), (M_WIN, 1, "WinCLIP+ 1-shot"), (M_DINO_ROT, 1, "AnomalyDINO+rot 1-shot"), (M_PC, 1, "PatchCore 1-shot")]:
             a = acc[(acc.model == m) & (acc.k_shot == k)].iloc[0]
-            pts.append((label, lat.loc[m, "latency_p50_ms"], a.img_auroc_mean, a.img_auroc_std, nb09.COLORS[m]))
+            pts.append((label, lat.loc[m, "latency_p50_ms"], a.img_auroc_mean, a.img_auroc_std, COLORS[m]))
     for label, x, yv, err, col in pts:
         ax.errorbar(x, yv, yerr=err, fmt="o", ms=7, color=col, capsize=3)
         below = label.startswith("SmolVLM") and "0-shot" in label
@@ -426,7 +444,7 @@ def main():
     if args.vlm and not args.plot_only:
         vlm_stage(args)
     elif args.vlm_summary:
-        summarize_vlm(args, nb09.load_datasets(args.data_root)[3])
+        summarize_vlm(args, load_datasets(args.data_root)[3])
     make_plot(args)
 
 

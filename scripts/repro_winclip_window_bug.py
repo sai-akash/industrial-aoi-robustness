@@ -15,30 +15,16 @@ Usage:
     python scripts/repro_winclip_window_bug.py
 """
 
+import sys
 from importlib.metadata import version
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from anomalib.models.image.winclip.torch_model import WinClipModel
 
-
-def window_embeddings_batch_first(self, feature_map: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
-    """The fix: same as anomalib's method, without the NLD -> LND permutes and using the model's own pooling."""
-    batch_size, n_masks = feature_map.shape[0], masks.shape[1]
-    class_index = torch.zeros(1, n_masks, dtype=int, device=feature_map.device)
-    masks = torch.cat((class_index, masks + 1)).T
-    masked = torch.cat([torch.index_select(feature_map, 1, mask) for mask in masks])
-    visual = self.clip.visual
-    masked = visual.transformer(visual.ln_pre(visual.patch_dropout(masked)))
-    pooled, _ = visual._pool(masked)  # noqa: SLF001
-    if visual.proj is not None:
-        pooled = pooled @ visual.proj
-    return pooled.reshape((n_masks, batch_size, -1)).permute(1, 0, 2)
-
-
-def window_spread(embeddings: torch.Tensor) -> float:
-    """Largest per-dimension std across the windows of one image; 0 means all windows are identical."""
-    return embeddings[0].std(dim=0).max().item()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from winclip_patch import window_embeddings_batch_first, window_spread  # noqa: E402
 
 
 @torch.inference_mode()

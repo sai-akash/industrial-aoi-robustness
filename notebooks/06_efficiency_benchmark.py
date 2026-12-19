@@ -138,19 +138,23 @@ def from_uint8_hwc(arr: np.ndarray) -> torch.Tensor:
 # --------------------------------------------------------------------------- #
 # Data
 # --------------------------------------------------------------------------- #
-def load_preprocessed_test_set(model, datamodule, degradation=None, severity=None):
+def load_preprocessed_test_set(model, datamodule, degradation=None, severity=None, seed=None):
     """Return (pre-processed images on CPU, labels) for the whole test split.
 
     Images go through the model's own pre-processor (resize + ImageNet
     normalisation), optionally after a degradation from src/augmentations.py.
     """
     images, labels = [], []
+    img_idx = 0
     for batch in datamodule.test_dataloader():
         x = field(batch, "image")
         if degradation is not None:
-            x = torch.stack(
-                [from_uint8_hwc(apply_augmentation(to_uint8_hwc(img), degradation, severity)) for img in x]
-            )
+            aug_batch = []
+            for img in x:
+                rng = np.random.default_rng([seed, img_idx]) if seed is not None else np.random.default_rng()
+                aug_batch.append(from_uint8_hwc(apply_augmentation(to_uint8_hwc(img), degradation, severity, rng=rng)))
+                img_idx += 1
+            x = torch.stack(aug_batch)
         with torch.inference_mode():
             x = model.pre_processor(x) if model.pre_processor else x
         images.append(x.cpu())
@@ -274,7 +278,7 @@ def run_config(args, backbone, ratio, device, out_dir):
     # Optional: is AUROC = 0.50 under noise a detector failure or score saturation?
     if args.noise_check:
         set_seed(args.seed)
-        x_noise, y_noise = load_preprocessed_test_set(model, datamodule, "noise", 3)
+        x_noise, y_noise = load_preprocessed_test_set(model, datamodule, "noise", 3, seed=args.seed)
         raw_n, post_n = score(model, x_noise, device)
         row.update(
             {

@@ -13,8 +13,8 @@ Full experimental detail behind the [project README](../README.md). Results come
 | Experiment | Input | Threads | Latency measured as |
 |:---|:---:|:---:|:---|
 | Memory-bank pruning (section 3) | 256 px | 4 | Batch-1 p50 with warm-up |
-| ONNX Runtime profiling (section 4) | 256 px | 4 | Batch-1 p50 with warm-up, per stage and end-to-end |
-| Few-shot detectors (section 5) | 240–448 px | 4 and 14 | Batch-1 p50 with warm-up, end-to-end, 10–50 runs, separate process |
+| ONNX Runtime & INT8 quantization (section 4) | 256 px | 1 and 4 | Batch-1 p50 with warm-up, per stage and interleaved rounds |
+| Few-shot & multi-category detectors (section 5) | 240–448 px | 4 and 14 | Batch-1 p50 with warm-up, end-to-end, 10–50 runs, separate process |
 | VLM judges (section 5.1) | 448 px | 14 | Median model forward time over 160 test images, excluding pre-processing |
 
 ---
@@ -160,6 +160,25 @@ We exported the ResNet-18 backbone to ONNX, benchmarked execution under ONNX Run
 - **At $r = 0.01$**: When the memory bank is pruned, the backbone becomes the primary bottleneck (52%). Running it on ONNX Runtime yields a **1.31× full-pipeline gain** (36.0 ms with full localization map, $\sim$28 FPS; or 25.7 ms / $\sim$39 FPS for image classification alone).
 - **Optimization Strategy**: Accelerating neural encoders provides minimal system gain unless paired with vector indexing / approximate nearest-neighbor search (e.g. FAISS/HNSW) once memory bank size scales.
 
+### 4.1 INT8 Backbone Quantization (Static Per-Channel vs. Dynamic UInt8)
+
+Because PatchCore compares test embeddings against a memory bank of training embeddings, quantizing the encoder shifts both sides of that comparison. [`notebooks/11_quantization_benchmark.py`](../notebooks/11_quantization_benchmark.py) calibrates static QDQ quantizers strictly on normal training images (`n = 100`), **rebuilds each variant's own 320-image coreset memory bank** (`r = 0.01`, `3,276` rows, `seed = 42`), evaluates paired bootstrap differences against FP32 ONNX (`2,000` resamples), and interleaves latency rounds across all variants at 1 and 4 threads:
+
+![Quantization Summary](quantization/quantization_summary.png)
+
+| Variant (`r = 0.01`, 3,276 bank rows) | ONNX Size | Min Cos vs. FP32 | Image AUROC | Paired $\Delta$ vs. FP32 (95% CI) | Pixel AUROC | Backbone p50 (1 / 4 thr) | Backbone Speedup vs. FP32 (4 thr) |
+|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **PyTorch FP32** *(latency ref.)* | — | — | — | — | — | 250.2 / 92.0 ms | 0.49× |
+| **FP32 ONNX** *(control)* | 11.14 MB | 1.0000 | 0.9438 | `0.0000` | 0.9826 | 149.0 / 44.9 ms | 1.00× |
+| **Dynamic UInt8** | **2.84 MB** | 0.9180 | 0.9418 | `-0.0020 [-0.0449, +0.0462]` | **0.9879** | 201.3 / 72.7 ms | 0.62× *(slower)* |
+| **Static MinMax (per-tensor)** | **2.84 MB** | 0.9099 | 0.9459 | `+0.0020 [-0.0341, +0.0374]` | 0.9840 | 64.7 / 19.4 ms | 2.32× |
+| **Static MinMax (per-channel)** | **2.87 MB** | **0.9829** | **0.9588** | `+0.0150 [-0.0082, +0.0419]` | 0.9777 | 67.4 / **18.4 ms** | **2.44×** |
+| **Static Percentile 99.9% (per-channel)** | **2.87 MB** | 0.9795 | 0.9574 | `+0.0135 [-0.0140, +0.0431]` | 0.9827 | 68.9 / 18.7 ms | 2.40× |
+
+* **Per-channel weight scales preserve feature geometry**: Per-channel static quantization keeps worst-case test-embedding cosine similarity at **0.9829** (vs. **0.9099** per-tensor), shrinks the ONNX model **3.9×** (`11.14 → 2.87 MB`), accelerates the backbone **2.44×** over FP32 ONNX (**5.0×** over PyTorch at 4 threads), and incurs no accuracy drop (95% CIs on $\Delta\text{AUROC}$ include 0).
+* **Why Dynamic UInt8 slows down CNNs**: Unlike Transformer linear layers, `Conv2d`-heavy ResNet-18 pays a steep runtime penalty computing dynamic min/max activation ranges per layer on CPU, making `Dynamic UInt8` **1.6× slower** than `FP32 ONNX` (`72.7 ms` vs. `44.9 ms`).
+* **Second Amdahl bottleneck**: Once static INT8 reduces backbone extraction to `18.4 ms`, kNN + anomaly-map generation account for **82%** of total runtime (`105.2 ms` full pipeline at 4 threads, **1.26×** vs. FP32 ONNX and **1.70×** vs. PyTorch).
+
 ---
 
 ## 5. Few-Shot Foundation Models & Vision-Language Models vs. PatchCore (Cold Start)
@@ -195,7 +214,7 @@ How well can a new inspection line detect defects when it has only $k = 0 \dots 
 
 ### 5.1 Prompt Engineering & Generative VLM Judges
 
-Can language replace the reference images? [`notebooks/10_vlm_prompts_and_judges.py`](../notebooks/10_vlm_prompts_and_judges.py) (a) re-scores WinCLIP with six prompt sets, all fixed before their results were seen and all reported, and (b) asks **Qwen2-VL-2B-Instruct** and **SmolVLM-256M-Instruct** *"Is this screw defective? Answer Yes or No."*, scoring each image by $\log P(	ext{Yes}) - \log P(	ext{No})$ of the next token (one forward pass, threshold-free AUROC). 1-shot puts a defect-free reference (the same image the 1-shot detectors use) in context.
+Can language replace the reference images? [`notebooks/10_vlm_prompts_and_judges.py`](../notebooks/10_vlm_prompts_and_judges.py) (a) re-scores WinCLIP with six prompt sets, all fixed before their results were seen and all reported, and (b) asks **Qwen2-VL-2B-Instruct** and **SmolVLM-256M-Instruct** *"Is this screw defective? Answer Yes or No."*, scoring each image by $\log P(\text{Yes}) - \log P(\text{No})$ of the next token (one forward pass, threshold-free AUROC). 1-shot puts a defect-free reference (the same image the 1-shot detectors use) in context.
 
 ![VLM Summary](vlm/vlm_summary.png)
 
@@ -210,64 +229,82 @@ Can language replace the reference images? [`notebooks/10_vlm_prompts_and_judges
 * **In-context reference hurts**: one good reference image lowers Qwen to 0.760 and makes SmolVLM answer "Yes" to 94% of all images; SmolVLM 1-shot is $-0.230$ $[-0.339, -0.119]$ below AnomalyDINO 1-shot.
 * **Prompt wording is not a lever**: no prompt set beats the default significantly (best: generic + named-defect prompts, $+0.038$ $[-0.017, +0.099]$ at 0-shot). Named-defect prompts collapse 0-shot localization (pixel AUROC 0.91 → 0.37–0.63).
 
+### 5.2 Multi-Category Generalization Across Product Geometries (`screw`, `transistor`, `tile`)
+
+To test whether the `screw` findings generalize beyond free-rotating parts—and to test the falsifiable boundary condition of 8-angle rotation augmentation (`+rot8`)—[`notebooks/12_multicategory_generalization.py`](../notebooks/12_multicategory_generalization.py) evaluates the same 10-seed nested reference protocol across three contrasting MVTec AD inspection regimes:
+1. **`screw`** *(unaligned free-rotating object: 320 train, 160 test)*
+2. **`transistor`** *(strictly aligned electronic component: 213 train, 100 test; includes `misplaced` orientation defects)*
+3. **`tile`** *(isotropic stochastic surface texture: 230 train, 117 test)*
+
+![Multi-Category Few-Shot Summary](multicategory/multicategory_summary.png)
+
+| Category | Model (image AUROC, mean ± std) | $k=0$ | $k=1$ | $k=4$ | $k=16$ | $k=\text{all}$ | Pixel AUROC ($k=16$) |
+|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **`screw`** | PatchCore R18 / `+rot8` | – | 0.464 / 0.544 | 0.513 / 0.682 | 0.658 / 0.834 | **0.969** / – | 0.951 / 0.981 |
+| *(unaligned)* | AnomalyDINO-S / `+rot8` | – | 0.650 / **0.845** | 0.779 / **0.876** | 0.876 / **0.904** | 0.937 / – | 0.978 / **0.986** |
+| | Single-pass CLIP | **0.697** | 0.779 | 0.818 | 0.859 | 0.919 | 0.958 |
+| **`transistor`** | PatchCore R18 / `+rot8` | – | 0.691 / 0.779 | 0.828 / 0.877 | 0.950 / 0.942 | 0.989 / – | **0.950** / 0.938 |
+| *(aligned)* | AnomalyDINO-S / `+rot8` | – | 0.839 / **0.902** | 0.924 / **0.959** | 0.973 / **0.982** | **0.996** / – | 0.873 / 0.858 |
+| | Single-pass CLIP | **0.888** | 0.830 | 0.845 | 0.895 | 0.940 | 0.899 |
+| **`tile`** | PatchCore R18 / `+rot8` | – | 0.942 / 0.959 | 0.958 / 0.971 | 0.974 / 0.981 | 0.986 / – | 0.927 / 0.930 |
+| *(texture)* | AnomalyDINO-S / `+rot8` | – | 0.998 / **0.998** | 0.999 / 0.999 | 0.999 / 1.000 | **1.000** / – | *0.684* / *0.683* |
+| | Single-pass CLIP | **1.000** | 0.998 | **1.000** | **1.000** | **1.000** | **0.948** |
+
+* **Cold-start foundation advantage holds across all three regimes**: At $k = 1$, AnomalyDINO significantly outperforms unrotated PatchCore on `screw` (`+0.381` with `+rot8`, `95% CI [+0.297, +0.458]`), `transistor` (`+0.148` unrotated `[+0.045, +0.258]`; `+0.211` with `+rot8`), and `tile` (`+0.056` `[+0.024, +0.094]`). Zero-shot CLIP also reaches **0.888** on `transistor` and **1.000** on `tile` with no normal images.
+* **PatchCore's 1-shot accuracy scales with within-image spatial redundancy**: Unrotated 1-shot PatchCore rises from `0.464` (`screw`, arbitrary pose) $\to$ `0.691` (`transistor`, fixed pose) $\to$ **`0.942` (`tile`)**, because a single stationary texture image already populates the memory bank with hundreds of representative surface patches.
+* **Pose augmentation (`+rot8`) matches physical pose invariance**: At $k = 16$, `+rot8` yields **`+0.176` AUROC** (`[+0.138, +0.218]`) on free-rotating `screw`, vs. **`-0.009` (n.s., `[-0.020, +0.001]`)** on upright `transistor` (where rotated normal patches slightly degrade pixel localization from `0.950 → 0.938`), and **`+0.0001` (n.s.)** for AnomalyDINO on `tile`.
+* **Failure mode found — PCA foreground masking on full-frame textures**: Although AnomalyDINO achieves `0.999` image AUROC on `tile`, its pixel localization drops to **`0.684`** (vs. **`0.948`** for Single-pass CLIP and **`0.927`** for PatchCore) because its PCA background mask assumes a foreground object surrounded by background and erroneously masks out ~50% of normal texture patches.
+
 ---
 
 ## 6. Repository Structure
 
 ```
 industrial-aoi-robustness/
+├── .github/workflows/ci.yml                 # Automated syntax check & unit test CI pipeline
+├── pyproject.toml                           # Package metadata, dependencies & pytest/ruff config
 ├── src/
-│   └── augmentations.py                     # Deterministic seeded optical corruptions + parameter logging
+│   ├── augmentations.py                     # Deterministic seeded optical corruptions + parameter logging
+│   ├── camera_setup.py                      # FOV, pixels/defect, thin-lens WD, motion-blur exposure & FPS budget
+│   ├── distance_cubes.py                    # Precomputed L2/cosine patch-distance cubes & few-shot scorers
+│   ├── fewshot.py                           # Multi-category MVTec loader, encoders & cached WinClipScorer
+│   ├── onnx_patchcore.py                    # 3-stage PatchCore decomposition & ONNX Runtime helpers
+│   ├── stats.py                             # Vectorized Mann-Whitney paired bootstrap CIs & split utilities
+│   └── winclip_patch.py                     # Batch-first fix for anomalib WinCLIP + OpenCLIP 3.x
+├── tests/                                   # 18 dataset-free unit tests (camera optics, augmentations, stats, ONNX)
 ├── notebooks/
 │   ├── 01_baseline.py                       # Model training & baseline evaluation
-│   ├── 02_test_augmentation.py              # Verification of degradation transforms
-│   ├── 03_robustness_eval.py                # Native-resolution optical robustness evaluation
-│   ├── 04_visualize_results.py              # Robustness curves & degradation plots
+│   ├── 02_test_augmentation.py              # Verification of 256×256 degradation transforms
+│   ├── 03_robustness_eval.py                # Native-resolution (1024×1024) optical robustness evaluation
+│   ├── 04_visualize_results.py              # Robustness curves & sensitivity heatmaps
 │   ├── 05_anomaly_demo.py                   # Defect localization & qualitative heatmaps
 │   ├── 06_efficiency_benchmark.py           # Memory-bank pruning & CPU Pareto benchmark
 │   ├── 07_onnx_backbone_benchmark.py        # Multi-stage profiling & ONNX Runtime benchmark
 │   ├── 08_robustness_stats.py               # Paired bootstrap CIs, per-defect analysis & PatchCore vs PaDiM
 │   ├── 09_foundation_models_fewshot.py      # Few-shot WinCLIP / AnomalyDINO / PatchCore, ablations & latency
-│   └── 10_vlm_prompts_and_judges.py         # CLIP prompt ablation & Qwen2-VL / SmolVLM yes/no judges
+│   ├── 10_vlm_prompts_and_judges.py         # CLIP prompt ablation & Qwen2-VL / SmolVLM yes/no judges
+│   ├── 11_quantization_benchmark.py         # Static per-channel vs dynamic INT8 ONNX backbone benchmark
+│   └── 12_multicategory_generalization.py   # Multi-category few-shot & pose-augmentation benchmark
 ├── scripts/
+│   ├── camera_setup.py                      # CLI calculator & plot for pixels/defect, max exposure & FPS budget
 │   └── repro_winclip_window_bug.py          # Minimal reproducer and fix for the WinCLIP window-embedding bug
 ├── results/
 │   ├── TECHNICAL_REPORT.md                  # This report
+│   ├── camera_setup_tradeoff.png            # Motion-blur exposure & frame-budget vs. part-speed chart
 │   ├── robustness_results.csv               # Synchronized optical robustness & bootstrap CI metrics
 │   ├── robustness_analysis.png              # 3-panel statistical robustness & model comparison summary
 │   ├── detection_demo_full.png              # Localization heatmaps across defects
-│   ├── efficiency_results.csv               # Memory bank size vs latency trade-offs
-│   ├── efficiency_tradeoff.png              # Pareto frontier chart
-│   ├── onnx_results.csv                     # Per-stage latency & ONNX speedup metrics
-│   ├── onnx_latency_breakdown.png           # 3-stage stacked latency breakdown chart
-│   ├── onnx_environment.json                # Benchmark hardware & framework metadata
-│   ├── foundation_fewshot/
-│   │   ├── RESULTS.md                       # Few-shot write-up, fidelity notes & published comparison
-│   │   ├── fewshot_runs.csv                 # Per (model, k, seed): image AUROC, FPR@95/99% TPR, pixel AUROC
-│   │   ├── fewshot_summary.csv              # Seed mean ± std and bootstrap CIs per (model, k)
-│   │   ├── fewshot_paired_comparison.csv    # Paired bootstrap differences (rotation, windows, baselines)
-│   │   ├── robustness_runs.csv / robustness_summary.csv  # 4-shot drops vs. own clean score
-│   │   ├── foundation_latency.csv           # Batch-1 CPU latency at 4 and 14 threads
-│   │   ├── published_reference.csv          # WinCLIP / AnomalyDINO paper numbers for screw
-│   │   ├── winclip_unpatched_reference.csv  # WinCLIP numbers before the window-embedding fix
-│   │   └── foundation_fewshot_summary.png
-│   ├── vlm/
-│   │   ├── clip_prompt_runs.csv / clip_prompt_summary.csv / clip_prompt_paired.csv  # Prompt ablation
-│   │   ├── vlm_judge_scores.csv             # Per-image Yes/No log-odds, answer & latency per VLM
-│   │   ├── vlm_judge_summary.csv            # AUROC, FPR@95% TPR, said-yes rates, latency
-│   │   ├── vlm_judge_paired.csv             # Paired bootstrap vs WinCLIP / AnomalyDINO
-│   │   └── vlm_summary.png
-│   └── stats/
-│       ├── per_image_predictions.csv        # 5,760 per-image raw & post-processed PatchCore predictions
-│       ├── padim_per_image_predictions.csv  # 5,760 per-image raw & post-processed PaDiM predictions
-│       ├── auroc_bootstrap_ci.csv           # PatchCore 2,000-resample paired bootstrap 95% CIs
-│       ├── padim_auroc_bootstrap_ci.csv     # PaDiM 2,000-resample paired bootstrap 95% CIs
-│       ├── model_comparison_bootstrap.csv   # Paired PatchCore vs PaDiM bootstrap diff & 95% CIs
-│       ├── auroc_seed_spread.csv            # Multi-seed (0, 1, 2) mean/std/min/max stability
-│       ├── per_defect_detection.csv         # Disjoint val_cal/test_eval fixed-threshold TPR & FPR
-│       ├── per_defect_auroc.csv             # Per-defect AUROC vs normal images across conditions
-│       ├── run_config.json                  # Exact seeds, calibration split, thresholds & package versions
-│       └── statistical_robustness_summary.png
+│   ├── efficiency_results.csv / efficiency_tradeoff.png
+│   ├── onnx_results.csv / onnx_latency_breakdown.png / onnx_environment.json
+│   ├── quantization/
+│   │   ├── quantization_results.csv         # FP32 vs Dynamic/Static INT8 accuracy, cosine parity & latency
+│   │   └── quantization_summary.png         # Latency & accuracy/model-size comparison chart
+│   ├── multicategory/
+│   │   ├── multicategory_runs.csv / multicategory_summary.csv / multicategory_paired.csv
+│   │   └── multicategory_summary.png        # Few-shot curves across screw, transistor & tile
+│   ├── foundation_fewshot/                  # RESULTS.md, few-shot CSVs, latency & published comparison
+│   ├── vlm/                                 # CLIP prompt ablation & generative VLM judge CSVs + plot
+│   └── stats/                               # Per-image predictions, bootstrap CIs, seed spread & run_config.json
 └── requirements.txt                         # Python dependencies
 ```
 
@@ -275,34 +312,39 @@ industrial-aoi-robustness/
 
 ## 7. Setup & Reproducible Execution
 
-### Prerequisites
+### Prerequisites & Automated Unit Tests
 ```bash
-pip install -r requirements.txt
+pip install -e ".[dev]"   # or: pip install -r requirements.txt
+
+# Dataset-free unit test suite (~7 s: augmentations, bootstrap CIs, distance cubes, ONNX stage parity)
+python -m unittest discover -s tests -v
 ```
 
 ### Reproducing All Benchmarks & Statistical Evaluations
 ```bash
-# 0. WinCLIP bug reproducer (no dataset needed)
+# 0. Camera-setup / motion-blur exposure calculator & WinCLIP bug reproducer (no dataset needed)
+python scripts/camera_setup.py --fov-mm 40 --sensor-px 1024 --defect-mm 0.5 --speed-m-s 0.8 --max-blur-px 1.0 --plot
 python scripts/repro_winclip_window_bug.py
 
 # 1. Reproducible Statistical Evaluation (Paired Bootstrap CIs, Per-Defect Breakdown, PatchCore vs. PaDiM)
-python notebooks/08_robustness_stats.py --n-bootstrap 2000 --seeds 0 1 2
-
-# Fast re-run of bootstrap CIs & plots from saved per-image predictions (no retraining needed):
-python notebooks/08_robustness_stats.py --reuse-predictions
+python notebooks/08_robustness_stats.py --n-boot 2000 --seeds 0 1 2
+python notebooks/08_robustness_stats.py --reuse-predictions   # fast re-run from saved predictions
 
 # 2. Memory-Bank Pruning & CPU Tradeoff Benchmark
 python notebooks/06_efficiency_benchmark.py --noise-check
 
-# 3. ONNX Runtime & Per-Stage Latency Profiling
+# 3. ONNX Runtime Profiling & INT8 Backbone Quantization
 python notebooks/07_onnx_backbone_benchmark.py --ratios 0.01 0.1 --threads 4
+python notebooks/11_quantization_benchmark.py --smoke         # fast pipeline check
+python notebooks/11_quantization_benchmark.py --ratios 0.01   # full 320-image INT8 benchmark
 
-# 4. Few-Shot Foundation Models (needs open-clip-torch; ~50 min on CPU, encodings cached in .cache/)
-python notebooks/09_foundation_models_fewshot.py --selfcheck   # cached scorers == anomalib forward
-python notebooks/09_foundation_models_fewshot.py               # accuracy, ablations, robustness
-python notebooks/09_foundation_models_fewshot.py --latency     # run separately on an idle machine
+# 4. Few-Shot Foundation Models & Multi-Category Generalization
+python notebooks/09_foundation_models_fewshot.py --selfcheck  # cached scorers == anomalib forward
+python notebooks/09_foundation_models_fewshot.py              # screw accuracy, ablations, robustness
+python notebooks/09_foundation_models_fewshot.py --latency    # run separately on an idle machine
+python notebooks/12_multicategory_generalization.py           # screw vs. transistor vs. tile
 
-# 5. Prompt ablation & VLM judges (needs transformers; downloads Qwen2-VL-2B ~4.4 GB + SmolVLM-256M ~0.5 GB)
-python notebooks/10_vlm_prompts_and_judges.py --clip-prompts    # reuses notebook 09's cached CLIP encodings
-python notebooks/10_vlm_prompts_and_judges.py --vlm             # ~1.7 h on CPU, resumable
+# 5. Prompt ablation & VLM judges (downloads Qwen2-VL-2B ~4.4 GB + SmolVLM-256M ~0.5 GB)
+python notebooks/10_vlm_prompts_and_judges.py --clip-prompts
+python notebooks/10_vlm_prompts_and_judges.py --vlm           # ~1.7 h on CPU, resumable
 ```
